@@ -1,7 +1,6 @@
 import { connectDatabase, disconnectDatabase } from '../config/database';
 import { LotteryResultMienBacModel } from '../models/LotteryResult';
 import { getEmailConfigStatus, sendEmail } from '../services/email.service';
-import { predictMienBacNumbers } from '../services/mien-bac-prediction.service';
 import { saveMienBacLast2PredictionSnapshot } from '../services/prediction-snapshot.service';
 import { MIEN_BAC_LAST2_PREDICTION_SNAPSHOT_VERSION } from '../services/prediction-learning-weight.service';
 import {
@@ -13,7 +12,7 @@ import {
   TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD,
   TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD,
   buildMienBacTransitionMultiHitSignal,
-  predictMienBacTransitionMatrix,
+  predictMienBacTransitionWithBaseline,
 } from '../services/mien-bac-transition-matrix.service';
 import { saveMienBacTransitionSnapshot } from '../services/mien-bac-transition-snapshot.service';
 import { getLatestMienBacTransitionConfig } from '../services/mien-bac-transition-learning.service';
@@ -60,19 +59,18 @@ async function main(): Promise<void> {
     throw new Error(`XSMB result history already reaches ${targetDate}; prediction publication is blocked.`);
   }
   const transitionConfig = await getLatestMienBacTransitionConfig();
-  const transitionRows = await predictMienBacTransitionMatrix({ historyDays, targetDate, top, config: transitionConfig });
+  const { transitionRows, baselineRows } = await predictMienBacTransitionWithBaseline({
+    historyDays, targetDate, top, config: transitionConfig,
+  });
   if (transitionRows.length === 0) throw new Error(`No XSMB Transition prediction rows for ${targetDate}`);
-
-  const rows = await predictMienBacNumbers({ target, targetDate, historyDays, top });
-  if (rows.length === 0) throw new Error(`No XSMB base prediction rows for ${targetDate}`);
 
   await saveMienBacLast2PredictionSnapshot({
     predictionDate,
     targetDate,
     kind: 'prediction',
     modelVersion: MIEN_BAC_LAST2_PREDICTION_SNAPSHOT_VERSION,
-    rows: rows.map((row) => ({
-      rank: row.rank,
+    rows: baselineRows.map((row, index) => ({
+      rank: index + 1,
       number: row.number,
       predictionScore: row.score,
       trendScore: '-',

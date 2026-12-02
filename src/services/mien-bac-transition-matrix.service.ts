@@ -62,17 +62,23 @@ export interface MienBacTransitionPlayFilter {
 
 interface TransitionSignal { residual: number; supportingEdges: number }
 
-export async function predictMienBacTransitionMatrix(options: {
+interface MienBacTransitionOptions {
   historyDays: number;
   targetDate: string;
   top?: number;
   config?: Partial<MienBacTransitionConfig>;
-}): Promise<MienBacTransitionPredictionRow[]> {
+}
+
+export async function predictMienBacTransitionMatrix(options: MienBacTransitionOptions): Promise<MienBacTransitionPredictionRow[]> {
+  return (await predictMienBacTransitionWithBaseline(options)).transitionRows;
+}
+
+export async function predictMienBacTransitionWithBaseline(options: MienBacTransitionOptions) {
   const fromDate = shiftDate(options.targetDate, -(options.historyDays - 1));
   const rows = await LotteryNumberMienBacModel.find({ province: 'xsmb', date: { $gte: fromDate, $lt: options.targetDate } })
     .select({ date: 1, last2: 1 }).sort({ date: 1 }).lean<HistoryRow[]>().exec();
   const weights = pickBayesianWeights(await getLatestPredictionLearningWeights());
-  return rankMienBacTransitionMatrix(buildDailyHits(rows), options.top ?? 5, weights, options.targetDate, resolveConfig(options.config));
+  return rankMienBacTransitionWithBaseline(buildDailyHits(rows), options.top ?? 5, weights, options.targetDate, resolveConfig(options.config));
 }
 
 export function rankMienBacTransitionMatrix(
@@ -82,8 +88,18 @@ export function rankMienBacTransitionMatrix(
   targetDate?: string,
   config: MienBacTransitionConfig = DEFAULT_MIEN_BAC_TRANSITION_CONFIG,
 ): MienBacTransitionPredictionRow[] {
+  return rankMienBacTransitionWithBaseline(dailyHits, top, weights, targetDate, config).transitionRows;
+}
+
+export function rankMienBacTransitionWithBaseline(
+  dailyHits: DailyHits[],
+  top = 5,
+  weights?: BayesianPredictionWeights,
+  targetDate?: string,
+  config: MienBacTransitionConfig = DEFAULT_MIEN_BAC_TRANSITION_CONFIG,
+): { transitionRows: MienBacTransitionPredictionRow[]; baselineRows: Array<{ number: string; score: string }> } {
   const resolved = resolveConfig(config);
-  if (dailyHits.length <= Math.max(...resolved.lags)) return [];
+  if (dailyHits.length <= Math.max(...resolved.lags)) return { transitionRows: [], baselineRows: [] };
   const candidates = buildCandidates('last2');
   const baseRows = rankCandidates(candidates, dailyHits, candidates.length, weights, 0.05, targetDate);
   const baseByNumber = new Map(baseRows.map((row) => [row.number, row.score]));
@@ -91,19 +107,28 @@ export function rankMienBacTransitionMatrix(
   const baseStats = stats(candidates.map((number) => baseByNumber.get(number) ?? 0));
   const transitionStats = stats(candidates.map((number) => transitionByNumber.get(number)?.residual ?? 0));
 
-  return candidates.map((number) => {
+  const scored = candidates.map((number) => {
     const baseScore = baseByNumber.get(number) ?? 0;
     const transition = transitionByNumber.get(number) ?? { residual: 0, supportingEdges: 0 };
     const baseZScore = zScore(baseScore, baseStats);
     const transitionZScore = zScore(transition.residual, transitionStats);
     return { number, baseScore, baseZScore, transitionResidual: transition.residual, transitionZScore,
       finalScore: baseZScore + resolved.lambda * transitionZScore, supportingEdges: transition.supportingEdges };
-  }).sort((left, right) => right.finalScore - left.finalScore || right.baseScore - left.baseScore || left.number.localeCompare(right.number))
+  });
+  const compareBase = (left: typeof scored[number], right: typeof scored[number]) =>
+    right.baseScore - left.baseScore || left.number.localeCompare(right.number);
+  const baselineRows = [...scored]
+    .sort((left, right) => right.baseZScore - left.baseZScore || compareBase(left, right))
+    .slice(0, top)
+    .map(({ number, baseScore }) => ({ number, score: baseScore.toFixed(4) }));
+  const transitionRows = scored
+    .sort((left, right) => right.finalScore - left.finalScore || compareBase(left, right))
     .slice(0, top)
     .map((row, index) => ({ rank: index + 1, number: row.number, finalScore: format(row.finalScore),
       baseScore: format(row.baseScore), baseZScore: format(row.baseZScore), transitionResidual: format(row.transitionResidual),
       transitionZScore: format(row.transitionZScore), supportingEdges: row.supportingEdges,
       drawsSinceLastSeen: countDrawsSinceLastSeen(row.number, dailyHits), historyDraws: dailyHits.length }));
+  return { transitionRows, baselineRows };
 }
 
 function countDrawsSinceLastSeen(candidate: string, draws: DailyHits[]): number {
