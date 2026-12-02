@@ -2,7 +2,6 @@ import { connectDatabase, disconnectDatabase } from '../config/database';
 import { getEmailConfigStatus, sendEmail } from '../services/email.service';
 import {
   getMienBacLast2PredictionTrendBlend,
-  getTrendingMienBacLast2,
   PredictionTarget,
   predictMienBacNumbers,
 } from '../services/mien-bac-prediction.service';
@@ -11,7 +10,6 @@ import { getMienBacDaSoPrediction, MienBacDaSoPrediction } from '../services/mie
 import { saveMienBacDaSoSnapshot } from '../services/da-so-snapshot.service';
 import { saveMienBacLast2PredictionSnapshot } from '../services/prediction-snapshot.service';
 import { MIEN_BAC_LAST2_PREDICTION_SNAPSHOT_VERSION } from '../services/prediction-learning-weight.service';
-import { getRecentLast2Summary } from '../services/recent-last2-summary.service';
 import {
   DEFAULT_MIEN_BAC_TRANSITION_CONFIG,
   MIEN_BAC_TRANSITION_FORMULA,
@@ -31,7 +29,6 @@ import { logger } from '../utils/logger';
 
 const DEFAULT_PREDICTION_TOP = 5;
 const DEFAULT_AUXILIARY_TOP = 5;
-const DEFAULT_RECENT_SUMMARY_DAYS = 7;
 const DEFAULT_MISSING_HEAD_TOP = 5;
 
 function option(name: string): string | undefined {
@@ -51,14 +48,9 @@ async function main(): Promise<void> {
   const top = Number(option('top') ?? process.env.PREDICTION_TOP ?? DEFAULT_PREDICTION_TOP);
   const trendRecentDays = Number(option('trend-recent-days') ?? process.env.PREDICTION_TREND_RECENT_DAYS ?? 30);
   const trendBaselineDays = Number(option('trend-baseline-days') ?? process.env.PREDICTION_TREND_BASELINE_DAYS ?? 90);
-  const trendTop = Number(option('trend-top') ?? process.env.PREDICTION_TREND_TOP ?? DEFAULT_PREDICTION_TOP);
   const blendPredictionTop = Number(option('blend-prediction-top') ?? process.env.PREDICTION_BLEND_PREDICTION_TOP ?? 20);
   const blendTrendTop = Number(option('blend-trend-top') ?? process.env.PREDICTION_BLEND_TREND_TOP ?? 20);
   const blendTop = Number(option('blend-top') ?? process.env.PREDICTION_BLEND_TOP ?? top);
-  const recentSummaryDays = Number(option('recent-summary-days') ?? process.env.PREDICTION_RECENT_SUMMARY_DAYS ?? DEFAULT_RECENT_SUMMARY_DAYS);
-  const recentSummaryTop = Number(
-    option('recent-summary-top') ?? process.env.PREDICTION_RECENT_SUMMARY_TOP ?? DEFAULT_AUXILIARY_TOP,
-  );
   const missingHeadTop = Number(option('missing-head-top') ?? process.env.PREDICTION_MISSING_HEAD_TOP ?? DEFAULT_MISSING_HEAD_TOP);
   const predictionDate = getVietnamDateString();
   const configuredTargetDate = option('target-date')?.trim() || process.env.PREDICTION_TARGET_DATE?.trim();
@@ -76,12 +68,9 @@ async function main(): Promise<void> {
   for (const [name, value] of [
     ['trend-recent-days', trendRecentDays],
     ['trend-baseline-days', trendBaselineDays],
-    ['trend-top', trendTop],
     ['blend-prediction-top', blendPredictionTop],
     ['blend-trend-top', blendTrendTop],
     ['blend-top', blendTop],
-    ['recent-summary-days', recentSummaryDays],
-    ['recent-summary-top', recentSummaryTop],
     ['missing-head-top', missingHeadTop],
   ] as const) {
     if (!Number.isInteger(value) || value <= 0) {
@@ -91,10 +80,6 @@ async function main(): Promise<void> {
 
   await connectDatabase();
   const rows = await predictMienBacNumbers({ target, historyDays, top });
-  const trendRows =
-    target === 'last2'
-      ? await getTrendingMienBacLast2({ recentDays: trendRecentDays, baselineDays: trendBaselineDays, top: trendTop })
-      : [];
   const blendRows =
     target === 'last2'
       ? await getMienBacLast2PredictionTrendBlend({
@@ -106,7 +91,6 @@ async function main(): Promise<void> {
           top: blendTop,
         })
       : [];
-  const recentSummaryRows = await getRecentSummaryRows(recentSummaryDays, recentSummaryTop);
   const missingHeadRows = await getMissingHeadRows(missingHeadTop);
   const daSo = target === 'last2' ? await getDaSoPrediction(historyDays) : undefined;
   const transitionPrediction = target === 'last2'
@@ -137,15 +121,7 @@ async function main(): Promise<void> {
     });
   }
 
-  console.log('Prediction');
-  console.table(rows);
-  if (trendRows.length > 0) {
-    console.log('Last2 Trend');
-    console.table(trendRows);
-  }
   if (blendRows.length > 0) {
-    console.log('Prediction + Trend Blend');
-    console.table(blendRows);
     await saveMienBacLast2PredictionSnapshot({
       predictionDate,
       targetDate,
@@ -159,10 +135,6 @@ async function main(): Promise<void> {
         source: row.source,
       })),
     });
-  }
-  if (recentSummaryRows.length > 0) {
-    console.log(`Recent Last2 Summary (${recentSummaryDays} days, all regions)`);
-    console.table(recentSummaryRows);
   }
   if (missingHeadRows.length > 0) {
     console.log('Mien Bac Missing Head Follow-up');
@@ -189,7 +161,6 @@ async function main(): Promise<void> {
     console.table([multiHitSignal.experimentalPlayFilter]);
   }
 
-  const summary = `Mien Bac prediction completed. Best ${target} candidate: ${rows[0].number}`;
   logger.info('Mien Bac prediction completed', {
     target,
     historyDays,
@@ -198,9 +169,7 @@ async function main(): Promise<void> {
     bestScore: rows[0].score,
     predictionDate,
     targetDate,
-    trendRows: trendRows.length,
     blendRows: blendRows.length,
-    recentSummaryRows: recentSummaryRows.length,
     missingHeadRows: missingHeadRows.length,
     daSoPairs: daSo?.pairs.length ?? 0,
     transitionRows: transitionRows.length,
@@ -212,21 +181,13 @@ async function main(): Promise<void> {
     return;
   }
 
+  const emailTitle = `Dự đoán XSMB hoàn tất. Số xếp hạng cao nhất: ${rows[0].number}`;
   await sendEmail({
-    subject: `[LotoAI] Mien Bac prediction for ${targetDate}: ${rows[0].number}`,
-    text: buildPredictionEmailText(summary, predictionDate, targetDate, target, historyDays, rows, trendRows, blendRows, recentSummaryRows, missingHeadRows, daSo, transitionRows, transitionConfig),
-    html: buildPredictionEmailHtml(summary, predictionDate, targetDate, target, historyDays, rows, trendRows, blendRows, recentSummaryRows, missingHeadRows, daSo, transitionRows, transitionConfig),
+    subject: `[LotoAI] Dự đoán XSMB ngày ${targetDate}: ${rows[0].number}`,
+    text: buildPredictionEmailText(emailTitle, predictionDate, targetDate, target, historyDays, missingHeadRows, daSo, transitionRows, transitionConfig),
+    html: buildPredictionEmailHtml(emailTitle, predictionDate, targetDate, target, historyDays, missingHeadRows, daSo, transitionRows, transitionConfig),
   });
   logger.info('Mien Bac prediction email sent successfully.');
-}
-
-async function getRecentSummaryRows(days: number, top: number): ReturnType<typeof getRecentLast2Summary> {
-  try {
-    return await getRecentLast2Summary({ days, top });
-  } catch (error) {
-    logger.warn('Recent last2 summary skipped', { error: error instanceof Error ? error.message : String(error) });
-    return [];
-  }
 }
 
 async function getMissingHeadRows(topPerHead: number): ReturnType<typeof getMienBacMissingHeadFollowUp> {
@@ -295,16 +256,35 @@ async function saveDaSoSnapshot(
   }
 }
 
+const TRANSITION_EMAIL_LABELS = {
+  'STRONG': 'Mạnh',
+  'FAIR': 'Khá',
+  'NORMAL': 'Bình thường',
+  'QUALIFIES': 'Đạt',
+  'WATCH': 'Theo dõi',
+  'SKIP': 'Bỏ qua',
+  'PLAY': 'Đạt điều kiện',
+  'Enabled': 'Đang bật',
+  'Disabled (lambda=0)': 'Đã tắt (lambda=0)',
+} as const;
+
+function describeTransitionSignal(
+  signal: ReturnType<typeof buildMienBacTransitionMultiHitSignal> | undefined,
+  lambda: number,
+): string {
+  if (!signal) return '';
+  if (lambda === 0) return 'Ma trận chuyển tiếp đang tắt nên phần dư không ảnh hưởng đến điểm cuối.';
+  if (signal.level === 'STRONG') return 'Tín hiệu mạnh. Cả ba điều kiện tham khảo đều đạt.';
+  if (signal.level === 'FAIR') return 'Tín hiệu khá. Hai điều kiện tham khảo đạt.';
+  return 'Tín hiệu bình thường. Có ít hơn hai điều kiện tham khảo đạt.';
+}
+
 function buildPredictionEmailText(
-  summary: string,
+  emailTitle: string,
   predictionDate: string,
   targetDate: string,
   target: PredictionTarget,
   historyDays: number,
-  rows: Awaited<ReturnType<typeof predictMienBacNumbers>>,
-  trendRows: Awaited<ReturnType<typeof getTrendingMienBacLast2>>,
-  blendRows: Awaited<ReturnType<typeof getMienBacLast2PredictionTrendBlend>>,
-  recentSummaryRows: Awaited<ReturnType<typeof getRecentLast2Summary>>,
   missingHeadRows: Awaited<ReturnType<typeof getMienBacMissingHeadFollowUp>>,
   daSo: MienBacDaSoPrediction | undefined,
   transitionRows: MienBacTransitionPredictionRow[],
@@ -314,138 +294,68 @@ function buildPredictionEmailText(
     ? buildMienBacTransitionMultiHitSignal(transitionRows, transitionConfig)
     : undefined;
   const header = [
-    summary,
-    `Prediction date: ${predictionDate}`,
-    `Target result date: ${targetDate}`,
-    `Target: ${target}`,
-    `History days: ${historyDays}`,
+    emailTitle,
+    `Ngày lập dự đoán: ${predictionDate}`,
+    `Ngày mở thưởng: ${targetDate}`,
+    `Loại dự đoán: ${target === 'last2' ? 'Hai số cuối' : 'Ba số cuối'}`,
+    `Số ngày lịch sử: ${historyDays}`,
     '',
   ];
-  const predictionBody = rows.map((row) =>
-    [
-      `#${row.rank}`,
-      `number=${row.number}`,
-      `score=${row.score}`,
-      `count=${row.count}`,
-      `lastSeen=${row.lastSeenDate}`,
-      `gapDays=${row.gapDays}`,
-      `repeatPenalty=${row.repeatPenalty}`,
-      `frequency=${row.frequencyScore}`,
-      `recent=${row.recentScore}`,
-      `trend=${row.trendScore}`,
-      `recency=${row.recencyScore}`,
-      `gap=${row.gapScore}`,
-      `weekday=${row.weekdayScore}`,
-      `markov=${row.markovScore}`,
-      `soiCau=${row.soiCauScore}`,
-      `reverse=${row.reverseScore}`,
-      `cycle=${row.cycleScore}`,
-      `digit=${row.digitScore}`,
-      `bridge=${row.bridgeScore}`,
-    ].join(' | '),
-  );
-  const trendHeader = trendRows.length > 0 ? ['', 'Last2 Trend', ''] : [];
-  const trendBody = trendRows.map((row) =>
-    [
-      `#${row.rank}`,
-      `number=${row.number}`,
-      `trendScore=${row.trendScore}`,
-      `trendLift=${row.trendLift}`,
-      `recent=${row.recentCount}`,
-      `baseline=${row.baselineCount}`,
-      `lastSeen=${row.lastSeenDate}`,
-      `gapDays=${row.gapDays}`,
-    ].join(' | '),
-  );
-  const blendHeader = blendRows.length > 0 ? ['', 'Prediction + Trend Blend', ''] : [];
-  const blendBody = blendRows.map((row) =>
-    [
-      `#${row.rank}`,
-      `number=${row.number}`,
-      `combined=${row.combinedScore}`,
-      `predictionRank=${row.predictionRank}`,
-      `predictionScore=${row.predictionScore}`,
-      `trendRank=${row.trendRank}`,
-      `trendScore=${row.trendScore}`,
-      `trendLift=${row.trendLift}`,
-      `source=${row.source}`,
-    ].join(' | '),
-  );
-  const recentSummaryHeader = recentSummaryRows.length > 0 ? ['', 'Recent Last2 Summary - All Regions', ''] : [];
-  const recentSummaryBody = recentSummaryRows.map((row) =>
-    [
-      `#${row.rank}`,
-      `number=${row.number}`,
-      `count=${row.count}`,
-      `mienBac=${row.mienBac}`,
-      `mienTrung=${row.mienTrung}`,
-      `mienNam=${row.mienNam}`,
-    ].join(' | '),
-  );
-  const missingHeadHeader = missingHeadRows.length > 0 ? ['', 'Mien Bac Missing Head Follow-up', ''] : [];
+  const missingHeadHeader = missingHeadRows.length > 0 ? ['', 'Theo dõi đầu số vắng XSMB', ''] : [];
   const missingHeadBody = missingHeadRows.map((row) =>
     [
-      `head=${row.missingHead}`,
+      `Đầu vắng: ${row.missingHead}`,
       `#${row.rank}`,
-      `number=${row.number}`,
-      `count=${row.count}`,
-      `hitDays=${row.hitDays}/${row.eventDays}`,
-      `hitRate=${row.hitRate}`,
-      `latestDate=${row.latestDate}`,
+      `Số: ${row.number}`,
+      `Số lần: ${row.count}`,
+      `Số kỳ trúng/tổng số kỳ: ${row.hitDays}/${row.eventDays}`,
+      `Tỷ lệ trúng: ${row.hitRate}`,
+      `Ngày gần nhất: ${row.latestDate}`,
     ].join(' | '),
   );
   const daSoBody = daSo
     ? [
         '',
-        'Da So - Reference Only',
-        `Selected numbers: ${daSo.numbers.map((row) => row.number).join(', ')}`,
-        `Formula: ${daSo.formula}`,
-        'Backtest is variable across time blocks; ranking score is not a guaranteed probability.',
-        ...daSo.pairs.map((row) => `#${row.rank} | pair=${row.pair} | score=${row.score} | individual=${row.individualScore} | coOccurrence=${row.coOccurrenceScore} | recentCoOccurrence=${row.recentCoOccurrenceScore} | lift=${row.associationLift} | estimatedPairRate=${row.estimatedPairRate}`),
+        'Đá số — Chỉ để tham khảo',
+        `Các số đã chọn: ${daSo.numbers.map((row) => row.number).join(', ')}`,
+        `Công thức: ${daSo.formula}`,
+        'Kết quả kiểm thử thay đổi theo giai đoạn. Điểm xếp hạng không phải xác suất trúng.',
+        ...daSo.pairs.map((row) => `#${row.rank} | Cặp: ${row.pair} | Điểm: ${row.score} | Điểm từng số: ${row.individualScore} | Đồng xuất hiện: ${row.coOccurrenceScore} | Đồng xuất hiện gần đây: ${row.recentCoOccurrenceScore} | Hệ số liên kết: ${row.associationLift} | Tỷ lệ ước tính: ${row.estimatedPairRate}`),
       ]
     : [];
   const transitionBody = transitionRows.length > 0
     ? [
         '',
-        'Prediction + Transition Matrix - Experimental Reference Only',
-        `Model version: ${MIEN_BAC_TRANSITION_MODEL_VERSION}`,
-        `Formula: ${MIEN_BAC_TRANSITION_FORMULA}`,
-        `Config: alpha=${transitionConfig.priorStrength} | topEdges=${transitionConfig.topEdges} | lags=${transitionConfig.lags.join(',')} | lagWeights=${transitionConfig.lagWeights.join(',')} | lambda=${transitionConfig.lambda}`,
-        'This isolated section does not affect Prediction, Blend, evaluation, or learning.',
-        ...transitionRows.map((row) => `#${row.rank} | number=${row.number} | drawsSinceLastSeen=${row.drawsSinceLastSeen} | final=${row.finalScore} | base=${row.baseScore} | baseZ=${row.baseZScore} | transitionResidual=${row.transitionResidual} | transitionZ=${row.transitionZScore} | supportingEdges=${row.supportingEdges} | historyDraws=${row.historyDraws}`),
+        'Dự đoán với ma trận chuyển tiếp — Thử nghiệm, chỉ để tham khảo',
+        `Phiên bản mô hình: ${MIEN_BAC_TRANSITION_MODEL_VERSION}`,
+        `Công thức: ${MIEN_BAC_TRANSITION_FORMULA}`,
+        `Cấu hình: alpha=${transitionConfig.priorStrength} | Số cạnh tối đa: ${transitionConfig.topEdges} | Độ trễ: ${transitionConfig.lags.join(',')} | Trọng số độ trễ: ${transitionConfig.lagWeights.join(',')} | lambda=${transitionConfig.lambda}`,
+        'Ma trận chuyển tiếp dùng cấu hình và kết quả đánh giá riêng.',
+        ...transitionRows.map((row) => `#${row.rank} | Số: ${row.number} | Số kỳ chưa xuất hiện: ${row.drawsSinceLastSeen} | Điểm cuối: ${row.finalScore} | Điểm cơ sở: ${row.baseScore} | Điểm Z cơ sở: ${row.baseZScore} | Phần dư chuyển tiếp: ${row.transitionResidual} | Điểm Z chuyển tiếp: ${row.transitionZScore} | Số cạnh hỗ trợ: ${row.supportingEdges} | Số kỳ lịch sử: ${row.historyDraws}`),
         '',
-        'Transition Multi-hit Signal >=2 - Experimental Reference Only',
-        `Signal level: ${transitionMultiHitSignal?.level}`,
-        `Filter status: ${transitionMultiHitSignal?.filterStatus}`,
-        `Conditions passed: ${transitionMultiHitSignal?.conditionsPassed}/3`,
-        `Top1 - Top5: ${transitionMultiHitSignal?.top1Top5Spread} (reference threshold > ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})`,
-        `Top1 - Top2: ${transitionMultiHitSignal?.top1Top2Gap} (reference threshold > ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})`,
-        `Average Transition Z: ${transitionMultiHitSignal?.averageTransitionZ} (reference threshold > ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})`,
-        `Transition contribution: ${transitionMultiHitSignal?.transitionContribution}`,
-        transitionMultiHitSignal?.conclusion ?? '',
-        'This signal is exploratory and does not guarantee >=2 hits.',
+        'Tín hiệu trúng từ 2 số — Thử nghiệm, chỉ để tham khảo',
+        `Mức tín hiệu: ${TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.level ?? 'NORMAL']}`,
+        `Trạng thái bộ lọc: ${TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.filterStatus ?? 'SKIP']}`,
+        `Số điều kiện đạt: ${transitionMultiHitSignal?.conditionsPassed}/3`,
+        `Chênh lệch hạng 1 và 5: ${transitionMultiHitSignal?.top1Top5Spread} (ngưỡng tham khảo > ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})`,
+        `Chênh lệch hạng 1 và 2: ${transitionMultiHitSignal?.top1Top2Gap} (ngưỡng tham khảo > ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})`,
+        `Điểm Z chuyển tiếp trung bình: ${transitionMultiHitSignal?.averageTransitionZ} (ngưỡng tham khảo > ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})`,
+        `Đóng góp của ma trận: ${TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.transitionContribution ?? 'Disabled (lambda=0)']}`,
+        describeTransitionSignal(transitionMultiHitSignal, transitionConfig.lambda),
+        'Tín hiệu thử nghiệm này không bảo đảm trúng từ 2 số.',
         '',
-        'Transition PLAY Filter - Experimental Reference Only',
-        `Play status: ${transitionMultiHitSignal?.experimentalPlayFilter.status ?? 'SKIP'}`,
-        `Top1 - Top5 passed: ${transitionMultiHitSignal?.experimentalPlayFilter.spreadPassed ? 'yes' : 'no'} (> ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})`,
-        `Top1 - Top2 passed: ${transitionMultiHitSignal?.experimentalPlayFilter.gapPassed ? 'yes' : 'no'} (> ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})`,
-        `Average Transition Z not overheated: ${transitionMultiHitSignal?.experimentalPlayFilter.transitionZNotOverheated ? 'yes' : 'no'} (<= ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})`,
-        transitionMultiHitSignal?.experimentalPlayFilter.conclusion ?? '',
-        'PLAY/SKIP is an experimental historical filter and does not guarantee a winning draw.',
+        'Bộ lọc chọn kỳ — Thử nghiệm, chỉ để tham khảo',
+        `Trạng thái chọn kỳ: ${TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.experimentalPlayFilter.status ?? 'SKIP']}`,
+        `Chênh lệch hạng 1 và 5 đạt ngưỡng: ${transitionMultiHitSignal?.experimentalPlayFilter.spreadPassed ? 'Có' : 'Không'} (> ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})`,
+        `Chênh lệch hạng 1 và 2 đạt ngưỡng: ${transitionMultiHitSignal?.experimentalPlayFilter.gapPassed ? 'Có' : 'Không'} (> ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})`,
+        `Điểm Z chuyển tiếp trung bình trong ngưỡng: ${transitionMultiHitSignal?.experimentalPlayFilter.transitionZNotOverheated ? 'Có' : 'Không'} (<= ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})`,
+        transitionMultiHitSignal?.experimentalPlayFilter.status === 'PLAY' ? 'Kỳ này đạt cả ba điều kiện của bộ lọc.' : 'Kỳ này chưa đạt đủ ba điều kiện của bộ lọc.',
+        'Bộ lọc thử nghiệm dùng dữ liệu lịch sử và không bảo đảm trúng.',
       ]
     : [];
 
   return [
     ...header,
-    'Prediction',
-    '',
-    ...predictionBody,
-    ...trendHeader,
-    ...trendBody,
-    ...blendHeader,
-    ...blendBody,
-    ...recentSummaryHeader,
-    ...recentSummaryBody,
     ...missingHeadHeader,
     ...missingHeadBody,
     ...daSoBody,
@@ -454,15 +364,11 @@ function buildPredictionEmailText(
 }
 
 function buildPredictionEmailHtml(
-  summary: string,
+  emailTitle: string,
   predictionDate: string,
   targetDate: string,
   target: PredictionTarget,
   historyDays: number,
-  rows: Awaited<ReturnType<typeof predictMienBacNumbers>>,
-  trendRows: Awaited<ReturnType<typeof getTrendingMienBacLast2>>,
-  blendRows: Awaited<ReturnType<typeof getMienBacLast2PredictionTrendBlend>>,
-  recentSummaryRows: Awaited<ReturnType<typeof getRecentLast2Summary>>,
   missingHeadRows: Awaited<ReturnType<typeof getMienBacMissingHeadFollowUp>>,
   daSo: MienBacDaSoPrediction | undefined,
   transitionRows: MienBacTransitionPredictionRow[],
@@ -471,79 +377,6 @@ function buildPredictionEmailHtml(
   const transitionMultiHitSignal = transitionRows.length > 0
     ? buildMienBacTransitionMultiHitSignal(transitionRows, transitionConfig)
     : undefined;
-  const tableRows = rows
-    .map(
-      (row) => `<tr>
-        <td>${escapeHtml(String(row.rank))}</td>
-        <td><strong>${escapeHtml(row.number)}</strong></td>
-        <td>${escapeHtml(row.score)}</td>
-        <td>${escapeHtml(String(row.count))}</td>
-        <td>${escapeHtml(row.lastSeenDate)}</td>
-        <td>${escapeHtml(String(row.gapDays))}</td>
-        <td>${escapeHtml(row.repeatPenalty)}</td>
-        <td>${escapeHtml(row.frequencyScore)}</td>
-        <td>${escapeHtml(row.recentScore)}</td>
-        <td>${escapeHtml(row.trendScore)}</td>
-        <td>${escapeHtml(row.recencyScore)}</td>
-        <td>${escapeHtml(row.gapScore)}</td>
-        <td>${escapeHtml(row.weekdayScore)}</td>
-        <td>${escapeHtml(row.markovScore)}</td>
-        <td>${escapeHtml(row.soiCauScore)}</td>
-        <td>${escapeHtml(row.reverseScore)}</td>
-        <td>${escapeHtml(row.cycleScore)}</td>
-        <td>${escapeHtml(row.digitScore)}</td>
-        <td>${escapeHtml(row.bridgeScore)}</td>
-      </tr>`,
-    )
-    .join('');
-  const trendTableRows = trendRows
-    .map(
-      (row) => `<tr>
-        <td>${escapeHtml(String(row.rank))}</td>
-        <td><strong>${escapeHtml(row.number)}</strong></td>
-        <td>${escapeHtml(row.trendScore)}</td>
-        <td>${escapeHtml(row.trendLift)}</td>
-        <td>${escapeHtml(String(row.recentCount))}</td>
-        <td>${escapeHtml(String(row.baselineCount))}</td>
-        <td>${escapeHtml(row.recentRate)}</td>
-        <td>${escapeHtml(row.baselineRate)}</td>
-        <td>${escapeHtml(row.lastSeenDate)}</td>
-        <td>${escapeHtml(String(row.gapDays))}</td>
-      </tr>`,
-    )
-    .join('');
-  const blendTableRows = blendRows
-    .map(
-      (row) => `<tr>
-        <td>${escapeHtml(String(row.rank))}</td>
-        <td><strong>${escapeHtml(row.number)}</strong></td>
-        <td>${escapeHtml(row.combinedScore)}</td>
-        <td>${escapeHtml(row.predictionRank)}</td>
-        <td>${escapeHtml(row.predictionScore)}</td>
-        <td>${escapeHtml(row.predictionCount)}</td>
-        <td>${escapeHtml(row.predictionGapDays)}</td>
-        <td>${escapeHtml(row.trendRank)}</td>
-        <td>${escapeHtml(row.trendScore)}</td>
-        <td>${escapeHtml(row.trendLift)}</td>
-        <td>${escapeHtml(row.trendRecentCount)}</td>
-        <td>${escapeHtml(row.trendBaselineCount)}</td>
-        <td>${escapeHtml(row.trendGapDays)}</td>
-        <td>${escapeHtml(row.source)}</td>
-      </tr>`,
-    )
-    .join('');
-  const recentSummaryTableRows = recentSummaryRows
-    .map(
-      (row) => `<tr>
-        <td>${escapeHtml(String(row.rank))}</td>
-        <td><strong>${escapeHtml(row.number)}</strong></td>
-        <td>${escapeHtml(String(row.count))}</td>
-        <td>${escapeHtml(String(row.mienBac))}</td>
-        <td>${escapeHtml(String(row.mienTrung))}</td>
-        <td>${escapeHtml(String(row.mienNam))}</td>
-      </tr>`,
-    )
-    .join('');
   const missingHeadTableRows = missingHeadRows
     .map(
       (row) => `<tr>
@@ -558,163 +391,70 @@ function buildPredictionEmailHtml(
       </tr>`,
     )
     .join('');
-  const trendSection =
-    trendRows.length > 0
-      ? `<h3>Last2 Trend</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <thead>
-        <tr>
-          <th>Rank</th>
-          <th>Number</th>
-          <th>Trend Score</th>
-          <th>Trend Lift</th>
-          <th>Recent Count</th>
-          <th>Baseline Count</th>
-          <th>Recent Rate</th>
-          <th>Baseline Rate</th>
-          <th>Last Seen</th>
-          <th>Gap Days</th>
-        </tr>
-      </thead>
-      <tbody>${trendTableRows}</tbody>
-    </table>`
-      : '';
-  const blendSection =
-    blendRows.length > 0
-      ? `<h3>Prediction + Trend Blend</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <thead>
-        <tr>
-          <th>Rank</th>
-          <th>Number</th>
-          <th>Combined</th>
-          <th>Prediction Rank</th>
-          <th>Prediction Score</th>
-          <th>Prediction Count</th>
-          <th>Prediction Gap</th>
-          <th>Trend Rank</th>
-          <th>Trend Score</th>
-          <th>Trend Lift</th>
-          <th>Trend Recent</th>
-          <th>Trend Baseline</th>
-          <th>Trend Gap</th>
-          <th>Source</th>
-        </tr>
-      </thead>
-      <tbody>${blendTableRows}</tbody>
-    </table>`
-      : '';
-  const recentSummarySection =
-    recentSummaryRows.length > 0
-      ? `<h3>Recent Last2 Summary - All Regions</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <thead>
-        <tr>
-          <th>Rank</th>
-          <th>Number</th>
-          <th>Total Count</th>
-          <th>Mien Bac</th>
-          <th>Mien Trung</th>
-          <th>Mien Nam</th>
-        </tr>
-      </thead>
-      <tbody>${recentSummaryTableRows}</tbody>
-    </table>`
-      : '';
   const missingHeadSection =
     missingHeadRows.length > 0
-      ? `<h3>Mien Bac Missing Head Follow-up</h3>
+      ? `<h3>Theo dõi đầu số vắng XSMB</h3>
     <table border="1" cellpadding="6" cellspacing="0">
       <thead>
         <tr>
-          <th>Missing Head</th>
-          <th>Rank</th>
-          <th>Number</th>
-          <th>Count</th>
-          <th>Hit Days</th>
-          <th>Event Days</th>
-          <th>Hit Rate</th>
-          <th>Latest Date</th>
+          <th>Đầu số vắng</th>
+          <th>Hạng</th>
+          <th>Số</th>
+          <th>Số lần</th>
+          <th>Số kỳ trúng</th>
+          <th>Số kỳ có đầu vắng</th>
+          <th>Tỷ lệ trúng</th>
+          <th>Ngày gần nhất</th>
         </tr>
       </thead>
       <tbody>${missingHeadTableRows}</tbody>
     </table>`
       : '';
   const daSoSection = daSo
-    ? `<h3>Da So - Reference Only</h3>
-    <p>Selected numbers: <strong>${escapeHtml(daSo.numbers.map((row) => row.number).join(', '))}</strong><br>
-    Formula: ${escapeHtml(daSo.formula)}<br>
-    Backtest varies across time blocks; ranking score is not a guaranteed probability.</p>
-    <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Rank</th><th>Pair</th><th>Score</th><th>Individual</th><th>Co-occurrence</th><th>Recent</th><th>Lift</th><th>Estimated rate</th></tr></thead>
+    ? `<h3>Đá số — Chỉ để tham khảo</h3>
+    <p>Các số đã chọn: <strong>${escapeHtml(daSo.numbers.map((row) => row.number).join(', '))}</strong><br>
+    Công thức: ${escapeHtml(daSo.formula)}<br>
+    Kết quả kiểm thử thay đổi theo giai đoạn. Điểm xếp hạng không phải xác suất trúng.</p>
+    <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Hạng</th><th>Cặp</th><th>Điểm</th><th>Điểm từng số</th><th>Đồng xuất hiện</th><th>Gần đây</th><th>Hệ số liên kết</th><th>Tỷ lệ ước tính</th></tr></thead>
     <tbody>${daSo.pairs.map((row) => `<tr><td>${row.rank}</td><td><strong>${escapeHtml(row.pair)}</strong></td><td>${row.score}</td><td>${row.individualScore}</td><td>${row.coOccurrenceScore}</td><td>${row.recentCoOccurrenceScore}</td><td>${row.associationLift}</td><td>${row.estimatedPairRate}</td></tr>`).join('')}</tbody></table>`
     : '';
   const transitionSection = transitionRows.length > 0
-    ? `<h3>Prediction + Transition Matrix - Experimental Reference Only</h3>
-    <p><strong>Model version:</strong> ${escapeHtml(MIEN_BAC_TRANSITION_MODEL_VERSION)}<br>
-    <strong>Formula:</strong> ${escapeHtml(MIEN_BAC_TRANSITION_FORMULA)}<br>
-    <strong>Config:</strong> alpha=${transitionConfig.priorStrength}, topEdges=${transitionConfig.topEdges}, lags=${transitionConfig.lags.join(',')}, lagWeights=${transitionConfig.lagWeights.join(',')}, lambda=${transitionConfig.lambda}<br>
-    This isolated section does not affect Prediction, Blend, evaluation, or learning.</p>
+    ? `<h3>Dự đoán với ma trận chuyển tiếp — Thử nghiệm, chỉ để tham khảo</h3>
+    <p><strong>Phiên bản mô hình:</strong> ${escapeHtml(MIEN_BAC_TRANSITION_MODEL_VERSION)}<br>
+    <strong>Công thức:</strong> ${escapeHtml(MIEN_BAC_TRANSITION_FORMULA)}<br>
+    <strong>Cấu hình:</strong> alpha=${transitionConfig.priorStrength}, Số cạnh tối đa: ${transitionConfig.topEdges}, Độ trễ: ${transitionConfig.lags.join(',')}, Trọng số độ trễ: ${transitionConfig.lagWeights.join(',')}, lambda=${transitionConfig.lambda}<br>
+    Ma trận chuyển tiếp dùng cấu hình và kết quả đánh giá riêng.</p>
     <table border="1" cellpadding="6" cellspacing="0">
-      <thead><tr><th>Rank</th><th>Number</th><th>Draws since last seen</th><th>Final</th><th>Base</th><th>Base Z</th><th>Transition residual</th><th>Transition Z</th><th>Supporting edges</th><th>History draws</th></tr></thead>
+      <thead><tr><th>Hạng</th><th>Số</th><th>Số kỳ chưa xuất hiện</th><th>Điểm cuối</th><th>Điểm cơ sở</th><th>Điểm Z cơ sở</th><th>Phần dư chuyển tiếp</th><th>Điểm Z chuyển tiếp</th><th>Số cạnh hỗ trợ</th><th>Số kỳ lịch sử</th></tr></thead>
       <tbody>${transitionRows.map((row) => `<tr><td>${row.rank}</td><td><strong>${escapeHtml(row.number)}</strong></td><td>${row.drawsSinceLastSeen}</td><td>${escapeHtml(row.finalScore)}</td><td>${escapeHtml(row.baseScore)}</td><td>${escapeHtml(row.baseZScore)}</td><td>${escapeHtml(row.transitionResidual)}</td><td>${escapeHtml(row.transitionZScore)}</td><td>${row.supportingEdges}</td><td>${row.historyDraws}</td></tr>`).join('')}</tbody>
     </table>
-    <h4>Transition Multi-hit Signal &gt;=2 - Experimental Reference Only</h4>
-    <p><strong>Signal level:</strong> ${escapeHtml(transitionMultiHitSignal?.level ?? 'NORMAL')}<br>
-    <strong>Filter status:</strong> ${escapeHtml(transitionMultiHitSignal?.filterStatus ?? 'SKIP')}<br>
-    <strong>Conditions passed:</strong> ${transitionMultiHitSignal?.conditionsPassed ?? 0}/3<br>
-    <strong>Top1 - Top5:</strong> ${escapeHtml(transitionMultiHitSignal?.top1Top5Spread ?? '0.000000')} (reference threshold &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})<br>
-    <strong>Top1 - Top2:</strong> ${escapeHtml(transitionMultiHitSignal?.top1Top2Gap ?? '0.000000')} (reference threshold &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})<br>
-    <strong>Average Transition Z:</strong> ${escapeHtml(transitionMultiHitSignal?.averageTransitionZ ?? '0.000000')} (reference threshold &gt; ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})<br>
-    <strong>Transition contribution:</strong> ${escapeHtml(transitionMultiHitSignal?.transitionContribution ?? 'Disabled')}<br>
-    ${escapeHtml(transitionMultiHitSignal?.conclusion ?? '')}<br>
-    This signal is exploratory and does not guarantee &gt;=2 hits.</p>
-    <h4>Transition PLAY Filter - Experimental Reference Only</h4>
-    <p><strong>Play status:</strong> ${escapeHtml(transitionMultiHitSignal?.experimentalPlayFilter.status ?? 'SKIP')}<br>
-    <strong>Top1 - Top5 passed:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.spreadPassed ? 'Yes' : 'No'} (threshold &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})<br>
-    <strong>Top1 - Top2 passed:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.gapPassed ? 'Yes' : 'No'} (threshold &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})<br>
-    <strong>Average Transition Z not overheated:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.transitionZNotOverheated ? 'Yes' : 'No'} (threshold &lt;= ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})<br>
-    ${escapeHtml(transitionMultiHitSignal?.experimentalPlayFilter.conclusion ?? '')}<br>
-    PLAY/SKIP is an experimental historical filter and does not guarantee a winning draw.</p>`
+    <h4>Tín hiệu trúng từ 2 số — Thử nghiệm, chỉ để tham khảo</h4>
+    <p><strong>Mức tín hiệu:</strong> ${escapeHtml(TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.level ?? 'NORMAL'])}<br>
+    <strong>Trạng thái bộ lọc:</strong> ${escapeHtml(TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.filterStatus ?? 'SKIP'])}<br>
+    <strong>Số điều kiện đạt:</strong> ${transitionMultiHitSignal?.conditionsPassed ?? 0}/3<br>
+    <strong>Chênh lệch hạng 1 và 5:</strong> ${escapeHtml(transitionMultiHitSignal?.top1Top5Spread ?? '0.000000')} (ngưỡng tham khảo &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})<br>
+    <strong>Chênh lệch hạng 1 và 2:</strong> ${escapeHtml(transitionMultiHitSignal?.top1Top2Gap ?? '0.000000')} (ngưỡng tham khảo &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})<br>
+    <strong>Điểm Z chuyển tiếp trung bình:</strong> ${escapeHtml(transitionMultiHitSignal?.averageTransitionZ ?? '0.000000')} (ngưỡng tham khảo &gt; ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})<br>
+    <strong>Đóng góp của ma trận:</strong> ${escapeHtml(TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.transitionContribution ?? 'Disabled (lambda=0)'])}<br>
+    ${escapeHtml(describeTransitionSignal(transitionMultiHitSignal, transitionConfig.lambda))}<br>
+    Tín hiệu thử nghiệm này không bảo đảm trúng từ 2 số.</p>
+    <h4>Bộ lọc chọn kỳ — Thử nghiệm, chỉ để tham khảo</h4>
+    <p><strong>Trạng thái chọn kỳ:</strong> ${escapeHtml(TRANSITION_EMAIL_LABELS[transitionMultiHitSignal?.experimentalPlayFilter.status ?? 'SKIP'])}<br>
+    <strong>Chênh lệch hạng 1 và 5 đạt ngưỡng:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.spreadPassed ? 'Có' : 'Không'} (ngưỡng &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP5_THRESHOLD})<br>
+    <strong>Chênh lệch hạng 1 và 2 đạt ngưỡng:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.gapPassed ? 'Có' : 'Không'} (ngưỡng &gt; ${TRANSITION_MULTI_HIT_TOP1_TOP2_THRESHOLD})<br>
+    <strong>Điểm Z chuyển tiếp trung bình trong ngưỡng:</strong> ${transitionMultiHitSignal?.experimentalPlayFilter.transitionZNotOverheated ? 'Có' : 'Không'} (ngưỡng &lt;= ${TRANSITION_MULTI_HIT_AVERAGE_Z_THRESHOLD})<br>
+    ${escapeHtml(transitionMultiHitSignal?.experimentalPlayFilter.status === 'PLAY' ? 'Kỳ này đạt cả ba điều kiện của bộ lọc.' : 'Kỳ này chưa đạt đủ ba điều kiện của bộ lọc.')}<br>
+    Bộ lọc thử nghiệm dùng dữ liệu lịch sử và không bảo đảm trúng.</p>`
     : '';
 
   return `<!doctype html>
-<html>
+<html lang="vi">
   <body>
-    <h2>${escapeHtml(summary)}</h2>
-    <p><strong>Prediction date:</strong> ${escapeHtml(predictionDate)}<br>
-    <strong>Target result date:</strong> ${escapeHtml(targetDate)}<br>
-    <strong>Target:</strong> ${escapeHtml(target)}<br>
-    <strong>History days:</strong> ${historyDays}</p>
-    <h3>Prediction</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <thead>
-        <tr>
-          <th>Rank</th>
-          <th>Number</th>
-          <th>Score</th>
-          <th>Count</th>
-          <th>Last Seen</th>
-          <th>Gap Days</th>
-          <th>Repeat Penalty</th>
-          <th>Frequency</th>
-          <th>Recent</th>
-          <th>Trend</th>
-          <th>Recency</th>
-          <th>Gap</th>
-          <th>Weekday</th>
-          <th>Markov</th>
-          <th>Soi Cau</th>
-          <th>Reverse</th>
-          <th>Cycle</th>
-          <th>Digit</th>
-          <th>Bridge</th>
-        </tr>
-      </thead>
-      <tbody>${tableRows}</tbody>
-    </table>
-    ${trendSection}
-    ${blendSection}
-    ${recentSummarySection}
+    <h2>${escapeHtml(emailTitle)}</h2>
+    <p><strong>Ngày lập dự đoán:</strong> ${escapeHtml(predictionDate)}<br>
+    <strong>Ngày mở thưởng:</strong> ${escapeHtml(targetDate)}<br>
+    <strong>Loại dự đoán:</strong> ${target === 'last2' ? 'Hai số cuối' : 'Ba số cuối'}<br>
+    <strong>Số ngày lịch sử:</strong> ${historyDays}</p>
     ${missingHeadSection}
     ${daSoSection}
     ${transitionSection}
