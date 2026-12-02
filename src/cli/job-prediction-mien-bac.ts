@@ -1,4 +1,5 @@
 import { connectDatabase, disconnectDatabase } from '../config/database';
+import { LotteryResultMienBacModel } from '../models/LotteryResult';
 import { getEmailConfigStatus, sendEmail } from '../services/email.service';
 import {
   getMienBacLast2PredictionTrendBlend,
@@ -56,6 +57,15 @@ async function main(): Promise<void> {
   const configuredTargetDate = option('target-date')?.trim() || process.env.PREDICTION_TARGET_DATE?.trim();
   const targetDate = configuredTargetDate || shiftDate(predictionDate, 1);
   assertDateString(targetDate);
+  const vietnamTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date());
+  if (targetDate < predictionDate || (targetDate === predictionDate && vietnamTime >= '18:15')) {
+    throw new Error(`Cannot publish an XSMB prediction after the draw has started: ${targetDate}`);
+  }
 
   if (!Number.isInteger(historyDays) || historyDays <= 0) {
     throw new Error('history-days must be a positive integer.');
@@ -79,10 +89,14 @@ async function main(): Promise<void> {
   }
 
   await connectDatabase();
-  const rows = await predictMienBacNumbers({ target, historyDays, top });
+  if (await LotteryResultMienBacModel.exists({ province: 'xsmb', date: { $gte: targetDate } })) {
+    throw new Error(`XSMB result history already reaches ${targetDate}; prediction publication is blocked.`);
+  }
+  const rows = await predictMienBacNumbers({ target, targetDate, historyDays, top });
   const blendRows =
     target === 'last2'
       ? await getMienBacLast2PredictionTrendBlend({
+          targetDate,
           historyDays,
           predictionTop: blendPredictionTop,
           recentDays: trendRecentDays,

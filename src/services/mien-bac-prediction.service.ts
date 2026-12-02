@@ -9,6 +9,7 @@ export type PredictionTarget = 'last2' | 'last3';
 
 export interface MienBacPredictionOptions {
   target: PredictionTarget;
+  targetDate?: string;
   historyDays: number;
   top: number;
   soiCauWeight?: number;
@@ -35,12 +36,14 @@ export interface MienBacBayesianWeightBacktestResult extends BayesianPredictionW
 }
 
 export interface MienBacLast2TrendOptions {
+  targetDate?: string;
   recentDays: number;
   baselineDays: number;
   top: number;
 }
 
 export interface MienBacLast2BlendOptions {
+  targetDate?: string;
   historyDays: number;
   predictionTop: number;
   recentDays: number;
@@ -359,10 +362,12 @@ export async function getMienBacLast2PredictionTrendBlend(
 ): Promise<MienBacLast2BlendRow[]> {
   const predictionRows = await predictMienBacNumbers({
     target: 'last2',
+    targetDate: options.targetDate,
     historyDays: options.historyDays,
     top: options.predictionTop,
   });
   const trendRows = await getTrendingMienBacLast2({
+    targetDate: options.targetDate,
     recentDays: options.recentDays,
     baselineDays: options.baselineDays,
     top: options.trendTop,
@@ -423,7 +428,10 @@ export async function getMienBacLast2PredictionTrendBlend(
 }
 
 export async function getTrendingMienBacLast2(options: MienBacLast2TrendOptions): Promise<MienBacLast2TrendRow[]> {
-  const latest = await LotteryNumberMienBacModel.findOne({ province: 'xsmb' })
+  const latest = await LotteryNumberMienBacModel.findOne({
+    province: 'xsmb',
+    ...(options.targetDate ? { date: { $lt: options.targetDate } } : {}),
+  })
     .sort({ date: -1 })
     .select({ date: 1 })
     .lean()
@@ -652,7 +660,10 @@ export async function backtestMienBacPrediction(
 }
 
 export async function predictMienBacNumbers(options: MienBacPredictionOptions): Promise<MienBacPredictionRow[]> {
-  const latest = await LotteryNumberMienBacModel.findOne({ province: 'xsmb' })
+  const latest = await LotteryNumberMienBacModel.findOne({
+    province: 'xsmb',
+    ...(options.targetDate ? { date: { $lt: options.targetDate } } : {}),
+  })
     .sort({ date: -1 })
     .select({ date: 1 })
     .lean()
@@ -685,6 +696,7 @@ export async function predictMienBacNumbers(options: MienBacPredictionOptions): 
     options.top,
     pickBayesianWeights(learnedWeights),
     options.soiCauWeight ?? DEFAULT_SOI_CAU_WEIGHT,
+    options.targetDate,
   );
 
   return scored
